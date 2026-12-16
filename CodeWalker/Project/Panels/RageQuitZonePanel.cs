@@ -19,16 +19,23 @@ namespace CodeWalker.Project.Panels
         private readonly List<Vector2> points = new List<Vector2>();
         private readonly List<float> pointHeights = new List<float>();
         private readonly HashSet<YmapEntityDef> manual = new HashSet<YmapEntityDef>();
-        private readonly HashSet<YmapEntityDef> excluded = new HashSet<YmapEntityDef>();
+        private static (uint, int, uint) PlacementKey(YmapEntityDef e) =>
+            (e.Ymap == null ? 0u : ZoneProjectSources.NameHash(e.Ymap), e.Index, e._CEntityDef.archetypeName.Hash);
+        private readonly HashSet<(uint, int, uint)> excluded = new HashSet<(uint, int, uint)>();
         private readonly List<YmapEntityDef> entities = new List<YmapEntityDef>();
         private readonly List<YmapFile> maps = new List<YmapFile>();
         private readonly List<YbnFile> bounds = new List<YbnFile>();
         private readonly List<string> warnings = new List<string>();
+        private ZoneProjectSources sources = new ZoneProjectSources(Array.Empty<GameFile>());
         private readonly TextBox nameBox = new TextBox { Text = "building_01", Width = 220 };
+        private string PackageName => nameBox.Text.Trim();
         private readonly NumericUpDown minZ = Number(-100), maxZ = Number(300), planeZ = Number(0);
         private readonly NumericUpDown contourPrecision = new NumericUpDown { Minimum = .02m, Maximum = 5, DecimalPlaces = 2, Increment = .05m, Value = .1m, Width = 110 };
         private readonly NumericUpDown pointX = Number(0), pointY = Number(0), pointZ = Number(0);
         private readonly CheckBox surfaceClicks = new CheckBox { Text = "Place clicks on mesh surfaces", Checked = true, AutoSize = true };
+        private readonly CheckBox buildBlend = new CheckBox { Text = "Generate .blend after export", AutoSize = true };
+        private readonly TextBox blendLibrary = new TextBox { Width = 241 };
+        private bool libraryEdited;
         private readonly Label pointLabel = new Label { AutoSize = true, Text = "No zone point selected" };
         private bool updatingPoint;
         private Vector3[] dragStart;
@@ -39,6 +46,8 @@ namespace CodeWalker.Project.Panels
         private readonly FlowLayoutPanel layout = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
         private CancellationTokenSource cancellation;
         private Vector3 pivot;
+        private YmapEntityDef pivotEntity;
+        private readonly CheckBox keepPivotMesh = new CheckBox { Text = "Keep pivot building HD mesh whole", AutoSize = true };
         private bool hasPivot, scanned;
         public bool Drawing { get; private set; }
         public bool EditingPoints { get; private set; }
@@ -62,9 +71,13 @@ namespace CodeWalker.Project.Panels
         public RageQuitZonePanel(ProjectForm project)
         {
             this.project = project; Dock = DockStyle.Fill; Controls.Add(layout);
-            AddLabel("ZONE PACKAGE — experimental v1.1.7\nVerified LOD loading. Separate standard / hi@ / ma@ YBNs.\nGenerated files: RAGE binary + XML. See REPORT.txt and LODS.txt.");
+            AddLabel("ZONE PACKAGE — experimental v1.5.1\nRAGE binary + XML, with optional Blender asset files.\nSee REPORT.txt and LODS.txt.");
+            string nameHint = $"Package name (1–{ZonePackageExporter.MaxPackageNameLength} characters, a–z, 0–9 or _)";
+            var nameLabel = AddLabel(nameHint);
             layout.Controls.Add(nameBox);
+            nameBox.TextChanged += (_, __) => nameLabel.Text = ZonePackageExporter.GetPackageNameError(PackageName) ?? nameHint;
             Button("Use selection as pivot", SetPivot);
+            layout.Controls.Add(keepPivotMesh);
             pivotLabel.MaximumSize = new System.Drawing.Size(340, 0); layout.Controls.Add(pivotLabel);
             Row("Drawing plane Z", planeZ); Row("Minimum Z", minZ); Row("Maximum Z", maxZ);
             minZ.ValueChanged += (_, __) => ZoneChanged(); maxZ.ValueChanged += (_, __) => ZoneChanged();
@@ -84,20 +97,85 @@ namespace CodeWalker.Project.Panels
             Button("Undo zone point edit", UndoPoint);
             Button("Clear zone", () => { StopDrawing(); SaveUndo(); points.Clear(); pointHeights.Clear(); SelectedPoint = -1; entities.Clear(); manual.Clear(); excluded.Clear(); maps.Clear(); bounds.Clear(); ZoneChanged(); RefreshItems(); });
             Button("Scan zone", async () => await Run(Scan));
-            Button("Add viewport selection", () => { foreach (var e in Selection()) { manual.Add(e); excluded.Remove(e); if (!entities.Contains(e)) entities.Add(e); } RefreshItems(); });
-            Button("Exclude highlighted entries", () => { foreach (YmapEntityDef e in items.SelectedItems.Cast<YmapEntityDef>().ToArray()) { excluded.Add(e); manual.Remove(e); entities.Remove(e); } RefreshItems(); });
+            Button("Add viewport selection", () => { foreach (var e in Selection()) { manual.Add(e); excluded.Remove(PlacementKey(e)); if (!entities.Contains(e)) entities.Add(e); } RefreshItems(); });
+            Button("Exclude highlighted entries", () => { foreach (YmapEntityDef e in items.SelectedItems.Cast<YmapEntityDef>().ToArray()) { excluded.Add(PlacementKey(e)); manual.RemoveWhere(m => PlacementKey(m) == PlacementKey(e)); entities.Remove(e); } RefreshItems(); });
+            items.FormattingEnabled = true; items.HorizontalScrollbar = true;
+            items.Format += (_, args) => {
+                if (!(args.ListItem is YmapEntityDef e)) return;
+                args.Value = DescribeEntity(e);
+            };
             layout.Controls.Add(items);
-            Button("Export new package…", async () => await Run(Export));
+            Button("View scanned sources…", ShowScannedSources);
+            layout.Controls.Add(buildBlend);
+            AddLabel("Blender Asset Library (.blend output folder)");
+            blendLibrary.Text = Properties.Settings.Default.ZoneBlendLibrary;
+            if (string.IsNullOrWhiteSpace(blendLibrary.Text))
+                blendLibrary.Text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "CodeWalker Assets");
+            var folderRow = new FlowLayoutPanel { Width = 340, Height = 32 };
+            var browse = new Button { Text = "Browse…", AutoSize = true };
+            folderRow.Controls.Add(blendLibrary); folderRow.Controls.Add(browse); layout.Controls.Add(folderRow);
+            browse.Click += (_, __) => {
+                using (var picker = new FolderBrowserDialog { Description = "Choose the shared Blender Asset Library folder", SelectedPath = blendLibrary.Text })
+                    if (picker.ShowDialog(this) == DialogResult.OK) { blendLibrary.Text = picker.SelectedPath; SaveEditedLibrary(); }
+            };
+            blendLibrary.TextChanged += (_, __) => libraryEdited = true;
+            blendLibrary.Validated += (_, __) => SaveEditedLibrary();
+            Button("Open Blender file builder…", () => LaunchBlendBuilder(null, SaveBlendLibrary()));
+            Button("Export new package…", async () => {
+                if (ZonePackageExporter.GetPackageNameError(PackageName) != null)
+                {
+                    layout.ScrollControlIntoView(nameLabel);
+                    nameBox.Focus();
+                    return;
+                }
+                await Run(Export);
+            });
             Button("Cancel current operation", () => cancellation?.Cancel());
             layout.Controls.Add(status);
             Status("Choose a pivot, draw a polygon, scan, then export. Navigation is available when drawing is stopped.");
         }
-        private void AddLabel(string text) => layout.Controls.Add(new Label { AutoSize = true, Text = text, MaximumSize = new System.Drawing.Size(340, 0) });
+        private Label AddLabel(string text)
+        {
+            var label = new Label { AutoSize = true, Text = text, MaximumSize = new System.Drawing.Size(340, 0) };
+            layout.Controls.Add(label);
+            return label;
+        }
         private void Row(string text, Control control)
         { var row = new FlowLayoutPanel { Width = 340, Height = 32 }; row.Controls.Add(new Label { Text = text, Width = 150, AutoSize = false }); row.Controls.Add(control); layout.Controls.Add(row); }
         private void Button(string text, Action action)
         { var b = new Button { Text = text, Width = 340, Height = 28 }; b.Click += (_, __) => { if (cancellation == null || text.StartsWith("Cancel")) { try { action(); } catch (Exception ex) { Status(ex.Message); } } }; layout.Controls.Add(b); }
         private void Status(string text) { if (!IsDisposed) status.Text = text; }
+        private string SaveBlendLibrary()
+        {
+            string path = blendLibrary.Text.Trim();
+            var root = Path.GetPathRoot(path);
+            if (string.IsNullOrEmpty(root) || root.Length < 3 || root.EndsWith(":"))
+                throw new ArgumentException("Choose an absolute folder for the Blender Asset Library.");
+            path = Path.GetFullPath(path);
+            if (File.Exists(path)) throw new ArgumentException("Choose a folder for the Blender Asset Library.");
+            if (libraryEdited || Properties.Settings.Default.ZoneBlendLibrary != path)
+            {
+                Properties.Settings.Default.ZoneBlendLibrary = path;
+                Properties.Settings.Default.Save();
+            }
+            libraryEdited = false;
+            return path;
+        }
+        private void SaveEditedLibrary()
+        {
+            if (!libraryEdited) return;
+            try { SaveBlendLibrary(); }
+            catch (Exception ex) { Status(ex.Message); }
+        }
+        private static void LaunchBlendBuilder(string package, string library)
+        {
+            string executable = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"CodeWalker.ZoneBlendBuilder.exe");
+            if (!File.Exists(executable)) throw new FileNotFoundException("Keep CodeWalker.ZoneBlendBuilder.exe beside CodeWalker.exe.",executable);
+            // A final backslash would escape the closing quote on Windows.
+            string FolderArg(string folder) => "\"" + Path.Combine(folder, ".") + "\"";
+            string arguments = "--output " + FolderArg(library) + (package == null ? " --gui" : " --input " + FolderArg(package) + " --auto-start");
+            Process.Start(new ProcessStartInfo(executable,arguments) {UseShellExecute = false});
+        }
         private IEnumerable<YmapEntityDef> Selection()
         {
             var s = World.CurrentMapSelection;
@@ -109,10 +187,12 @@ namespace CodeWalker.Project.Panels
             var selected = Selection().ToArray();
             if (selected.Length != 1) throw new InvalidOperationException("Select exactly one building in the viewport.");
             pivot = selected[0].Position; hasPivot = true;
-            nameBox.Text = new string(selected[0].Name.ToLowerInvariant().Select(c => char.IsLetterOrDigit(c) && c < 128 ? c : '_').Take(48).ToArray());
+            pivotEntity = selected[0];
+            nameBox.Text = new string(selected[0].Name.ToLowerInvariant().Select(c => char.IsLetterOrDigit(c) && c < 128 ? c : '_').Take(ZonePackageExporter.MaxPackageNameLength).ToArray());
             pivotLabel.Text = "Pivot: " + selected[0].Name + " — " + pivot;
             planeZ.Value = Clamp(pivot.Z); minZ.Value = Clamp(pivot.Z - 10); maxZ.Value = Clamp(pivot.Z + 150);
-            manual.Add(selected[0]); ZoneChanged();
+            if (!selected[0].IsMlo) manual.Add(selected[0]);
+            ZoneChanged();
         }
         private static decimal Clamp(float value) => Math.Max(-10000, Math.Min(10000, (decimal)value));
         public void AddPoint(Vector3 world)
@@ -188,7 +268,29 @@ namespace CodeWalker.Project.Panels
         }
         private void ValidateZone() => new ZoneClipper(points.Select(p => p - new Vector2(pivot.X, pivot.Y)), (float)minZ.Value - pivot.Z, (float)maxZ.Value - pivot.Z);
         private void RefreshItems()
-        { items.BeginUpdate(); items.Items.Clear(); items.Items.AddRange(entities.Cast<object>().ToArray()); items.EndUpdate(); Status(entities.Count + " candidate entities. Manual additions are also clipped at export."); }
+        { items.BeginUpdate(); items.Items.Clear(); items.Items.AddRange(entities.Cast<object>().ToArray()); items.EndUpdate(); Status(entities.Count + " candidate entities. HD props are kept whole."); }
+        private string DescribeEntity(YmapEntityDef e)
+        {
+            var descriptions = new List<string> { e.Name + (e.IsMlo ? " [INT]" : ""),
+                sources.DescribeVisual(e, World.GameFileCache), sources.Describe(e.Ymap), sources.Describe(e.Archetype?.Ytyp) };
+            if (!e.IsMlo && e.Archetype != null && World.GameFileCache.IsInited)
+                descriptions.AddRange(ZoneProjectSources.TextureHashes(e.Archetype, World.GameFileCache)
+                    .Select(h => sources.Describe(sources.Find(GameFileType.Ytd, h))));
+            return string.Join(" | ", descriptions.Where(d => d != null));
+        }
+        private void ShowScannedSources()
+        {
+            if (!scanned) { Status("Scan the zone to list its sources."); return; }
+            var lines = entities.Select(DescribeEntity).Concat(new[] { "", "World collision candidates (before clipping)" })
+                .Concat(bounds.Select(sources.Describe)).Concat(new[] { "", "Map candidates (before clipping)" })
+                .Concat(maps.Select(sources.Describe));
+            using (var dialog = new Form { Text = "Zone scan sources", Width = 920, Height = 510, StartPosition = FormStartPosition.CenterParent })
+            {
+                dialog.Controls.Add(new TextBox { Multiline = true, ReadOnly = true, WordWrap = false,
+                    ScrollBars = ScrollBars.Both, Dock = DockStyle.Fill, Lines = lines.ToArray() });
+                dialog.ShowDialog(this);
+            }
+        }
         private async Task Run(Func<CancellationToken, Task> action)
         {
             if (cancellation != null) return;
@@ -233,6 +335,12 @@ namespace CodeWalker.Project.Panels
             Status(note);
             MessageBox.Show(this, note, "Pre-draw complete");
         }
+        private GameFile[] ProjectFiles()
+        {
+            var open = project.CurrentProjectFile;
+            return open == null ? Array.Empty<GameFile>() : open.YmapFiles.Cast<GameFile>().Concat(open.YbnFiles)
+                .Concat(open.YtypFiles).Concat(open.YdrFiles).Concat(open.YddFiles).Concat(open.YftFiles).Concat(open.YtdFiles).ToArray();
+        }
         private async Task Scan(CancellationToken token)
         {
             scanned = false;
@@ -240,7 +348,8 @@ namespace CodeWalker.Project.Panels
             if (!World.GameFileCache.IsInited || World.Space.MapDataStore == null || World.Space.BoundsStore == null) throw new InvalidOperationException("Wait for the world cache to finish loading.");
             var min = new Vector3(points.Min(p => p.X), points.Min(p => p.Y), (float)minZ.Value);
             var max = new Vector3(points.Max(p => p.X), points.Max(p => p.Y), (float)maxZ.Value);
-            var volume = new ZoneClipper(points, min.Z, max.Z);
+            var origin = min;
+            var volume = new ZoneClipper(points.Select(p => p - new Vector2(origin.X, origin.Y)), 0, max.Z - origin.Z);
             uint[] mapHashes, boundHashes;
             lock (World.Renderer.RenderSyncRoot)
             {
@@ -249,15 +358,15 @@ namespace CodeWalker.Project.Panels
             }
             var cache = World.GameFileCache;
             // Apply project overrides before loading: an edited file need not wait for its game counterpart.
-            var projectMaps = (project.CurrentProjectFile?.YmapFiles ?? new List<YmapFile>()).ToArray();
-            var projectBounds = (project.CurrentProjectFile?.YbnFiles ?? new List<YbnFile>()).ToArray();
-            var projectMapHashes = new HashSet<uint>(projectMaps.Select(m => m._CMapData.name.Hash));
-            var projectBoundNames = new HashSet<string>(projectBounds.Select(b => b.Name), StringComparer.OrdinalIgnoreCase);
+            var projectFiles = ProjectFiles();
+            var projectMaps = projectFiles.OfType<YmapFile>().ToArray();
+            var projectBounds = projectFiles.OfType<YbnFile>().ToArray();
+            var projectSources = new ZoneProjectSources(projectFiles);
             string MapName(uint hash) => cache.GetYmapEntry(hash)?.Path ?? ("YMAP 0x" + hash.ToString("X8"));
             string BoundName(uint hash) => cache.GetYbnEntry(hash)?.Path ?? ("YBN 0x" + hash.ToString("X8"));
-            var loadedMaps = await ZoneResourceLoader.LoadAsync(mapHashes.Where(h => !projectMapHashes.Contains(h)), cache.GetYmap, MapName,
+            var loadedMaps = await ZoneResourceLoader.LoadAsync(mapHashes.Where(h => !projectSources.OverridesMap(h)), cache.GetYmap, MapName,
                 (done, total, file) => Status("Scan YMAP: " + done + "/" + total + "\n" + file), token);
-            var loadedBounds = await ZoneResourceLoader.LoadAsync(boundHashes.Where(h => !projectBoundNames.Contains(cache.GetYbnEntry(h)?.Name)), cache.GetYbn, BoundName,
+            var loadedBounds = await ZoneResourceLoader.LoadAsync(boundHashes.Where(h => projectSources.Find(GameFileType.Ybn, h) == null), cache.GetYbn, BoundName,
                 (done, total, file) => Status("Scan YBN: " + done + "/" + total + "\n" + file), token);
             var scanWarnings = new List<string>();
             scanWarnings.AddRange(loadedMaps.Missing.Select(h => "Indexed map not found: " + MapName(h)));
@@ -265,88 +374,110 @@ namespace CodeWalker.Project.Panels
             var mapFiles = loadedMaps.Files.Values.Concat(projectMaps).Distinct().ToList();
             var boundFiles = loadedBounds.Files.Values.Concat(projectBounds).Distinct().ToList();
             var scanEntities = new List<YmapEntityDef>();
+            var manualKeys = new HashSet<(uint, int, uint)>(manual.Select(PlacementKey));
+            var scannedMapHashes = new HashSet<uint>(mapFiles.Select(ZoneProjectSources.NameHash));
             foreach (var map in mapFiles)
             {
                 token.ThrowIfCancellationRequested();
-                lock (World.Renderer.RenderSyncRoot) map.InitYmapEntityArchetypes(cache);
                 foreach (var entity in map.AllEntities ?? new YmapEntityDef[0])
                 {
-                    if (entity.Archetype == null) { scanWarnings.Add(map.Name + ": missing archetype " + entity.Name); continue; }
-                    var a = entity.BBMin; var b = entity.BBMax;
-                    if (b.X < min.X || a.X > max.X || b.Y < min.Y || a.Y > max.Y || b.Z < min.Z || a.Z > max.Z) continue;
-                    if (ZonePackageExporter.IsHd(entity) && !volume.Contains(entity.Position)) continue;
-                    if (!excluded.Contains(entity)) scanEntities.Add(entity);
+                    var archetype = projectSources.Archetype(entity._CEntityDef.archetypeName,cache);
+                    lock (World.Renderer.RenderSyncRoot)
+                        if (entity.Archetype != archetype) entity.SetArchetype(archetype);
+                    if (entity.Archetype == null && !entity.IsMlo) { scanWarnings.Add(map.Name + ": missing archetype " + entity.Name); continue; }
+                    var key = PlacementKey(entity);
+                    var box = projectSources.ScanBounds(entity);
+                    var a = box.Minimum; var b = box.Maximum;
+                    if (!manualKeys.Contains(key) && (b.X < min.X || a.X > max.X || b.Y < min.Y || a.Y > max.Y ||
+                        !volume.OverlapsBox(a - origin, b - origin))) continue;
+                    scanEntities.Add(entity);
                 }
             }
-            foreach (var entity in manual) if (!scanEntities.Contains(entity) && !excluded.Contains(entity)) scanEntities.Add(entity);
+            foreach (var entity in manual)
+            {
+                var key = PlacementKey(entity);
+                if (scannedMapHashes.Contains(key.Item1) || projectSources.OverridesMap(key.Item1)) continue;
+                if (sources.IsProject(entity.Ymap) && !projectSources.IsProject(entity.Ymap)) continue;
+                scanEntities.Add(entity);
+            }
+            var overrides = projectSources.PlacementOverrides(scanEntities);
+            foreach (var pair in overrides)
+                if (manualKeys.Contains(PlacementKey(pair.Key))) manualKeys.Add(PlacementKey(pair.Value));
+            scanEntities.RemoveAll(e => overrides.ContainsKey(e) || excluded.Contains(PlacementKey(e)));
+            // Interior bounds are local to their placement. Never feed one to the world-space YBN clipper.
+            var localHashes = new HashSet<uint>();
+            foreach (var a in projectFiles.OfType<YtypFile>().SelectMany(y=>y.AllArchetypes ?? Array.Empty<Archetype>()).OfType<MloArchetype>())
+                foreach (var h in new uint[]{a.Hash,a.BaseArchetypeDef.name,a.BaseArchetypeDef.physicsDictionary}) localHashes.Add(h);
+            foreach (var e in mapFiles.SelectMany(m=>m.AllEntities ?? Array.Empty<YmapEntityDef>()).Concat(manual).Where(e=>e.IsMlo))
+                foreach (var h in ZoneProjectSources.InteriorHashes(e)) localHashes.Add(h);
+            boundFiles.RemoveAll(b => {
+                var stem = Path.GetFileNameWithoutExtension(b.FilePath ?? b.Name ?? b.RpfFileEntry?.Name) ?? "";
+                var hash = JenkHash.GenHash(stem.Substring(ZonePackageExporter.CollisionPrefix(stem).Length).ToLowerInvariant());
+                return localHashes.Contains(hash) || World.Space.IsInteriorBound(hash) || projectSources.Archetype(hash,cache) is MloArchetype;
+            });
+            foreach (var e in scanEntities.Where(e => e.IsMlo))
+                await projectSources.InteriorCollision(e, cache.GetYbn, Status, token);
             // Commit only a complete scan. Cancellation/failure keeps the previous candidate list and the drawn zone.
             token.ThrowIfCancellationRequested();
             maps.Clear(); maps.AddRange(mapFiles); bounds.Clear(); bounds.AddRange(boundFiles);
             entities.Clear(); entities.AddRange(scanEntities); warnings.Clear(); warnings.AddRange(scanWarnings);
-            // HD is selected by origin (plus manual additions). LOD candidates are clipped at export.
-            scanned = true; RefreshItems();
-            Status(entities.Count + " candidates, " + maps.Count + " maps, " + bounds.Count + " collision files. Review candidates and exclude unwanted variants before export.");
+            manual.Clear(); manual.UnionWith(scanEntities.Where(e => manualKeys.Contains(PlacementKey(e))));
+            sources = projectSources; scanned = true; RefreshItems();
+            int missing = entities.Count(e => !e.IsMlo && sources.ProjectModel(e.Archetype).MissingEntry);
+            Status(entities.Count + " candidates, " + maps.Count + " maps, " + bounds.Count + " collision files. "
+                + (overrides.Count == 0 ? "" : overrides.Count + " overlapping game placements replaced by project placements. ")
+                + (missing == 0 ? "Review candidates and exclude unwanted variants before export."
+                    : missing + " placement(s) missing from project YDDs will be omitted. See View scanned sources."));
         }
         private async Task Export(CancellationToken token)
         {
             if (!hasPivot) throw new InvalidOperationException("Choose the pivot building first.");
+            string library = buildBlend.Checked ? SaveBlendLibrary() : null;
             ValidateZone();
-            if (!scanned) await Scan(token);
+            bool sourcesChanged = scanned && !sources.Matches(ProjectFiles());
+            if (!scanned || sourcesChanged || project.CurrentProjectFile != null) await Scan(token);
+            if (sourcesChanged)
+            {
+                Status("The loaded project files changed since your scan. The source list has been refreshed. Review it, then export.");
+                return;
+            }
             string folder;
             using (var dialog = new FolderBrowserDialog { Description = "Choose the parent folder. A new folder with the package name will be created." })
             { if (dialog.ShowDialog(this) != DialogResult.OK) return; folder = dialog.SelectedPath; }
-            var request = new ZonePackageExporter.Request { Name = nameBox.Text.Trim(), OutputDirectory = folder, Pivot = pivot,
-                Polygon = points.ToArray(), MinZ = (float)minZ.Value, MaxZ = (float)maxZ.Value, Maps = maps.ToList(), Collisions = bounds.ToList(), Warnings = warnings.ToList() };
+            var request = new ZonePackageExporter.Request { Name = PackageName, OutputDirectory = folder, Pivot = pivot,
+                Polygon = points.ToArray(), MinZ = (float)minZ.Value, MaxZ = (float)maxZ.Value, Maps = maps.ToList(), Collisions = bounds.ToList(), Warnings = warnings.ToList(), Sources = sources };
             string importer = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "import_zone_package.py");
             if (File.Exists(importer)) request.ImporterPath = importer;
             var cache = World.GameFileCache;
+            var volume = request.LocalVolume();
             foreach (var entity in entities.Distinct())
             {
                 token.ThrowIfCancellationRequested();
-                if (entity.Archetype == null) entity.SetArchetype(cache.GetArchetype(entity._CEntityDef.archetypeName));
-                if (entity.Archetype == null) { request.Warnings.Add(entity.Name + ": missing archetype; omitted."); continue; }
-                var drawable = await ZoneResourceLoader.LoadDrawableAsync(entity.Archetype, cache.GetYdd, cache.GetYdr, cache.GetYft,
-                    file => Status("Loading drawable " + entity.Name + "…\n" + file), token);
-                if (ZonePackageExporter.IsHd(entity))
-                {
-                    request.Assets.Add(new ZonePackageExporter.Asset { Entity = entity, Drawable = drawable as Drawable, FragmentDrawable = drawable as FragDrawable });
-                    if (drawable == null) request.Warnings.Add(entity.Name + ": original HD reference retained; drawable did not load, so embedded collisions could not be extracted.");
-                    continue; // No HD texture loading or mesh serialization is needed.
-                }
-                if (drawable == null) throw new InvalidOperationException(entity.Name + ": LOD resource not found. Export stopped to avoid an incomplete LOD level.");
-                if (!(drawable is Drawable d)) { request.Warnings.Add(entity.Name + ": unsupported LOD drawable type " + drawable.GetType().Name + "; omitted."); continue; }
-                var asset = new ZonePackageExporter.Asset { Entity = entity, Drawable = d };
-                var textureHashes = new List<uint>(); var seen = new HashSet<uint>(); uint txdHash = entity.Archetype.TextureDict.Hash;
-                while (txdHash != 0 && seen.Add(txdHash))
-                { textureHashes.Add(txdHash); txdHash = cache.TryGetParentYtdHash(txdHash); }
-                var texturesLoaded = await ZoneResourceLoader.LoadAsync(textureHashes, cache.GetYtd,
-                    h => cache.GetYtdEntry(h)?.Path ?? ("YTD 0x" + h.ToString("X8")),
-                    (done, total, file) => Status("Textures for " + entity.Name + ": " + done + "/" + total + "\n" + file), token);
-                var txds = textureHashes.Where(texturesLoaded.Files.ContainsKey).Select(h => texturesLoaded.Files[h]).ToList();
-                foreach (uint missing in texturesLoaded.Missing) request.Warnings.Add(entity.Name + ": texture dictionary not found: 0x" + missing.ToString("X8"));
-                foreach (var texture in d.ShaderGroup?.Shaders?.data_items?.SelectMany(s => s.ParametersList?.Parameters ?? new ShaderParameter[0]).Where(p => p.DataType == 0).Select(p => p.Data as TextureBase).Where(t => t != null) ?? Enumerable.Empty<TextureBase>())
-                {
-                    uint hash = JenkHash.GenHash(texture.Name.ToLowerInvariant());
-                    var resolved = d.ShaderGroup?.TextureDictionary?.Lookup(hash) ?? txds.Where(t => t.Loaded).Select(t => t.TextureDict?.Lookup(hash)).FirstOrDefault(t => t != null);
-                    if (resolved == null)
-                    {
-                        var fallback = await ZoneResourceLoader.LoadAsync(new[] { hash }, cache.TryGetTextureDictForTexture,
-                            h => "texture lookup: " + texture.Name + " (0x" + h.ToString("X8") + ")",
-                            (done, total, file) => Status("Resolving " + file), token);
-                        if (fallback.Files.TryGetValue(hash, out var txd)) resolved = txd.TextureDict?.Lookup(hash);
-                    }
-                    if (resolved == null) request.Warnings.Add(entity.Name + ": texture not resolved: " + texture.Name);
-                    else asset.Textures.Add(resolved);
-                }
+                var current = sources.Archetype(entity._CEntityDef.archetypeName,cache);
+                lock (World.Renderer.RenderSyncRoot) if (current != entity.Archetype) entity.SetArchetype(current);
+                if (entity.Archetype == null && !entity.IsMlo) { request.Warnings.Add(entity.Name + ": missing archetype; omitted."); continue; }
+                bool keepWhole = keepPivotMesh.Checked && pivotEntity != null && (PlacementKey(entity) == PlacementKey(pivotEntity)
+                    || (sources.IsProject(entity.Ymap) && entity._CEntityDef.archetypeName == pivotEntity._CEntityDef.archetypeName
+                        && entity.Position == pivot && entity.Scale == pivotEntity.Scale
+                        && (entity.Orientation == pivotEntity.Orientation || entity.Orientation == -pivotEntity.Orientation)));
+                var asset = await ZoneResourceLoader.LoadAssetAsync(entity, cache, volume, pivot, request.Warnings, Status, token, sources, keepWhole);
+                asset.ManuallyIncludedInterior = entity.IsMlo && manual.Contains(entity);
                 request.Assets.Add(asset);
             }
+            if (!sources.Matches(ProjectFiles())) throw new InvalidOperationException("The loaded project files changed during export. Scan the zone again.");
             var exporter = new ZonePackageExporter(request, token);
             var progress = new Progress<string>(Status);
             var result = await Task.Run(() => exporter.Export(s => ((IProgress<string>)progress).Report(s)), token);
-            Status("Exported " + result.References + " HD references, " + result.Assets + " LOD drawables. " + result.Warnings.Count + " warning(s). " + result.Directory);
-            MessageBox.Show(this, "Package: " + result.Directory + "\n\n" + result.References + " original HD references\n" + result.Assets + " generated LOD drawables\n" + result.CollisionTriangles + " collision triangles\n" + result.CollisionPrimitives + " native collision primitives\n" + result.CutCollisionPrimitives + " primitives clipped\n" + result.PropCollisionParts + " prop collision parts processed\n" + result.OcclusionTriangles + " occlusion triangles\n\nRAGE binary + XML for every generated resource.\n" + result.Warnings.Count + " warning(s): read REPORT.txt before use."
+            string counts = result.References + " HD references, " + result.ClippedHd + " clipped HD, " + (result.Assets - result.ClippedHd) + " LOD drawables, " + result.Interiors + " interiors (" + result.InteriorEmpties + " empties).";
+            Status(counts + " " + result.Warnings.Count + " warning(s). " + result.Directory);
+            if (library != null) LaunchBlendBuilder(result.Directory, library);
+            MessageBox.Show(this, "Package: " + result.Directory + "\n\n" + counts + "\n" + result.CollisionTriangles + " static world collision triangles\n" + result.CollisionPrimitives + " native collision primitives\n" + result.CutCollisionPrimitives + " primitives clipped\n" + result.OcclusionTriangles + " occlusion triangles\n\nRAGE binary + XML for every generated resource.\n" + result.Warnings.Count + " warning(s): read REPORT.txt before use."
                 + (result.FinalizationNotice == null ? "" : "\n\n" + result.FinalizationNotice), "Zone package exported");
         }
-        protected override void Dispose(bool disposing) { if (disposing) cancellation?.Cancel(); base.Dispose(disposing); }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { cancellation?.Cancel(); SaveEditedLibrary(); }
+            base.Dispose(disposing);
+        }
     }
 }

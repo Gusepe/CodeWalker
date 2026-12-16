@@ -2065,9 +2065,10 @@ namespace CodeWalker.GameFiles
             Archetype arch = null;
             projectArchetypes.TryGetValue(hash, out arch);
             if (arch != null) return arch;
-            archetypeDict.TryGetValue(hash, out arch);
-            return arch;
+            return GetGameArchetype(hash);
         }
+        internal Archetype GetGameArchetype(uint hash) =>
+            archetypesLoaded && archetypeDict.TryGetValue(hash, out var arch) ? arch : null;
         public MapDataStoreNode GetMapNode(uint hash)
         {
             if (!IsInited) return null;

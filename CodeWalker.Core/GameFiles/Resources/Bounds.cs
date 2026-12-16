@@ -2100,30 +2100,16 @@ namespace CodeWalker.GameFiles
 
         public void CalculateQuantum()
         {
-            Quantum = (BoxMax - BoxMin) * 0.5f / 32767.0f;
-
-
-            //var min = new Vector3(float.MaxValue);
-            //var max = new Vector3(float.MinValue);
-            //if (Vertices != null)
-            //{
-            //    foreach (var v in Vertices)
-            //    {
-            //        min = Vector3.Min(min, v);
-            //        max = Vector3.Max(max, v);
-            //    }
-            //}
-            //if (VerticesShrunk != null)
-            //{
-            //    foreach (var v in VerticesShrunk)
-            //    {
-            //        min = Vector3.Min(min, v);
-            //        max = Vector3.Max(max, v);
-            //    }
-            //}
-            //var maxsiz = Vector3.Max(min.Abs(), max.Abs());
-            //var q = (maxsiz+Margin) / 32767.0f;
-            //Quantum = q;
+            var extent = (BoxMax - BoxMin) * 0.5f;
+            // Vertices are stored as signed 16-bit offsets from CenterGeom.
+            // A BVH box computed at world coordinates can round inward, and an
+            // off-center geometry can extend beyond its box's half-size. Ensure
+            // the stored offsets fit; otherwise BoundVertex_s silently clamps them.
+            if (Vertices != null)
+                foreach (var v in Vertices) extent = Vector3.Max(extent, v.Abs());
+            if (VerticesShrunk != null)
+                foreach (var v in VerticesShrunk) extent = Vector3.Max(extent, v.Abs());
+            Quantum = extent / 32767.0f;
         }
 
         public void BuildMaterials()

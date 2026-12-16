@@ -23,12 +23,20 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        if (args.Length == 6 && args[0] == "--project-ydd-gap")
+        { ZoneProjectSourceTests.YddGap(args[1], args[2], args[3], args[4], args[5]); return; }
+        if (args.Length == 5 && args[0] == "--project-sources")
+        { ZoneProjectSourceTests.Run(args[1], args[2], args[3], args[4]); return; }
         if (args.Length > 1 && args[0] == "--editor")
         { EditorControlTests(args[1]); Console.WriteLine("PASS: " + checks + " editor checks."); return; }
         if (args.Length > 1 && args[0] == "--validate-package")
         { ValidatePackage(args[1]); Console.WriteLine("PASS: " + checks + " package checks (read only)."); return; }
         if (args.Length > 3 && args[0] == "--replay-world-collisions")
         { ZoneRealCollisionTests.Run(args[1], args[2], args[3]); return; }
+        if (args.Length >= 4 && args[0] == "--replay-zone")
+        { ReplayZone(args[1], args[2], args[3], args.Skip(4).ToArray()); return; }
+        if (args.Length > 3 && args[0] == "--replay-partial-collisions")
+        { ZoneRealCollisionTests.ReplayPartial(args[1], args[2], args[3],args.Length > 4 ? args[4] : null); return; }
         if (args.Length > 2 && args[0] == "--audit-lods")
         { ZoneRealLodTests.Audit(args[1], args[2], args.Length > 3 ? args[3] : null); return; }
         if (args.Length > 1 && args[0] == "--validate-slod")
@@ -46,6 +54,42 @@ static class Program
         var concave = new ZoneClipper(new[] { new Vector2(0,0), new Vector2(2,0), new Vector2(2,1), new Vector2(1,1), new Vector2(1,2), new Vector2(0,2) }, -1, 1);
         Check(Math.Abs(Area(concave.Clip(P(-10,-10), P(10,-10), P(0,20))) - 3) < 0.0001, "Concave clipping area failed.");
         Check(!concave.Contains(new Vector3(1.5f,1.5f,0)), "Concave notch filled.");
+        var meshCutter = new ZoneClipper.MeshCutter(concave);
+        var inside = new[] { P(.1f,.1f), P(1.9f,.2f), P(.3f,.8f) };
+        Check(meshCutter.Clip(inside[0],inside[1],inside[2]).Single().SequenceEqual(inside),
+            "Interior face was subdivided or lost its original indices.");
+        Check(Math.Abs(Area(meshCutter.Clip(P(-10,-10),P(10,-10),P(0,20))) - 3) < .0001f,
+            "The mesh cutter filled a concave notch or lost part of a surrounding triangle.");
+        var edgeA = P(.1f,.2f); var edgeB = P(3,.2f);
+        var cut1 = meshCutter.Clip(edgeA,edgeB,P(.2f,.8f)).SelectMany(t=>t).First(v=>(v.Position-new Vector3(2,.2f,0)).Length()<1e-5f);
+        var cut2 = meshCutter.Clip(edgeB,edgeA,P(.2f,.1f)).SelectMany(t=>t).First(v=>(v.Position-new Vector3(2,.2f,0)).Length()<1e-5f);
+        Check(ReferenceEquals(cut1,cut2), "Adjacent indexed faces failed to share their cut edge vertex.");
+        var seam = meshCutter.Clip(P(.1f,.2f),P(3,.2f),P(.2f,.8f)).SelectMany(t=>t).First(v=>(v.Position-cut1.Position).Length()<1e-5f);
+        Check(!ReferenceEquals(cut1,seam), "Coincident disconnected source edges were welded.");
+        var rng = new Random(17);
+        ZoneClipper.Vertex RandomPoint() => P((float)rng.NextDouble()*5-1.5f,(float)rng.NextDouble()*5-1.5f,(float)rng.NextDouble()*4-2);
+        for (int i=0; i<100; i++)
+        {
+            var a=RandomPoint(); var b=RandomPoint(); var c=RandomPoint();
+            Check(Math.Abs(Area(concave.Clip(a,b,c)) - Area(meshCutter.Clip(a,b,c))) < .0001f,
+                "Visual clipping changed the covered area across a concave boundary or a height plane.");
+        }
+        Check(!concave.OverlapsBox(new Vector3(1.1f,1.1f,0), new Vector3(2,2,0)), "Scan selected a decal in a concave notch.");
+        var project = new ZoneProjectSources(Array.Empty<GameFile>());
+        var room = new YmapEntityDef { IsMlo = true, Archetype = new MloArchetype(), BBMin = new Vector3(-200), BBMax = new Vector3(200) };
+        bool SelectsRoom(Vector3 position)
+        {
+            room.Position = position;
+            var box = project.ScanBounds(room);
+            return concave.OverlapsBox(box.Minimum, box.Maximum);
+        }
+        Check(!SelectsRoom(new Vector3(1.5f,1.5f,0)), "MLO visibility bounds leaked through a concave notch.");
+        Check(!SelectsRoom(new Vector3(.5f,.5f,2)), "MLO above the height range was selected.");
+        Check(SelectsRoom(new Vector3(0,1,1)) && SelectsRoom(new Vector3(.5f,.5f,0)), "MLO inside or on the boundary was lost.");
+        room.IsMlo = false;
+        Check(SelectsRoom(new Vector3(50,50,0)), "An overlapping exterior model with an outside pivot was dropped.");
+        Check(zone.OverlapsBox(new Vector3(-20,-20,0), new Vector3(20,20,0)), "Scan missed a surrounding ground tile.");
+        Check(!zone.OverlapsBox(new Vector3(-20,-20,2), new Vector3(20,20,3)), "Scan included geometry above the zone.");
         Check(zone.Clip(P(-1,-1,5), P(1,-1,5), P(0,1,5)).Count == 0, "Z rejection failed.");
         var height = zone.Clip(P(-0.5f,0,-5), P(0.5f,0,5), P(0.5f,0,-5));
         Check(height.Count > 0 && height.SelectMany(t => t).All(v => zone.Contains(v.Position)), "Z clipping failed.");
@@ -64,6 +108,7 @@ static class Program
             ExportGeometryCountRegression(args[0], output);
             ExportTextureConflictRegression(args[0], output);
             ExportReferenceOnly(output);
+            ExportBoxOccluders(output);
             FinalizationTests(output);
             ZoneCollisionTests.Run(args[0], output, Check);
         }
@@ -128,6 +173,81 @@ static class Program
             CheckResourcePairs(result.Directory);
         }
         finally { persistent?.Dispose(); }
+    }
+
+    // Replay the viewport's game-file scan using the exact polygon from a recorded export.
+    static void ReplayZone(string directory, string game, string output, string[] projectPaths)
+    {
+        var manifest = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(Path.Combine(directory,"manifest.json")));
+        float[] Numbers(object value) => ((System.Collections.IEnumerable)value).Cast<object>().Select(Convert.ToSingle).ToArray();
+        var p = Numbers(manifest["pivot_world"]);
+        var request = new ZonePackageExporter.Request {
+            Name = (string)manifest["name"], OutputDirectory = output, Pivot = new Vector3(p[0],p[1],p[2]),
+            ImporterPath = Path.GetFullPath(Path.Combine("tools","import_zone_package.py")),
+            MinZ = Convert.ToSingle(manifest["min_z_world"]), MaxZ = Convert.ToSingle(manifest["max_z_world"]),
+            Polygon = ((System.Collections.IEnumerable)manifest["polygon_world"]).Cast<object>().Select(Numbers).Select(v=>new Vector2(v[0],v[1])).ToArray()
+        };
+        var volume = request.LocalVolume();
+        var min = new Vector3(request.Polygon.Min(v=>v.X),request.Polygon.Min(v=>v.Y),request.MinZ);
+        var max = new Vector3(request.Polygon.Max(v=>v.X),request.Polygon.Max(v=>v.Y),request.MaxZ);
+        GTA5Keys.LoadFromPath(game);
+        var cache = new GameFileCache(2L * 1024 * 1024 * 1024,60,game,false,"",false,"");
+        cache.Init(s=>{},Console.WriteLine);
+        var space = new Space(); space.Init(cache, Console.WriteLine);
+        GameFile ReadProjectFile(string path)
+        {
+            var data = File.ReadAllBytes(path);
+            var entry = RpfFile.CreateResourceFileEntry(ref data, 0);
+            entry.Name = Path.GetFileName(path);
+            GameFile file = Path.GetExtension(path).ToLowerInvariant() switch
+            {
+                ".ymap" => new YmapFile(), ".ytyp" => new YtypFile(), ".ybn" => new YbnFile(),
+                ".ydr" => new YdrFile(), ".ydd" => new YddFile(), ".yft" => new YftFile(), ".ytd" => new YtdFile(),
+                _ => throw new InvalidDataException("Unsupported project file: " + path)
+            };
+            ((PackedFile)file).Load(ResourceBuilder.Decompress(data), entry);
+            file.FilePath = path;
+            file.Loaded = true;
+            return file;
+        }
+        var projectFiles = projectPaths.Select(ReadProjectFile).ToList();
+        request.Sources = new ZoneProjectSources(projectFiles);
+        using (var cancel = new CancellationTokenSource())
+        {
+            var worker = Task.Run(()=> { while (!cancel.IsCancellationRequested) { cache.ContentThreadProc(); Thread.Sleep(1); } });
+            try
+            {
+                var maps = ZoneResourceLoader.LoadAsync(space.MapDataStore.GetItems(ref min,ref max).Select(n=>n.Name.Hash)
+                    .Where(space.IsYmapCurrentlyAvailable).Where(h=>!request.Sources.OverridesMap(h)),cache.GetYmap,h=>h.ToString(),null,CancellationToken.None).GetAwaiter().GetResult();
+                var bounds = ZoneResourceLoader.LoadAsync(space.BoundsStore.GetItems(ref min,ref max).Select(n=>n.Name.Hash).Where(h=>request.Sources.Find(GameFileType.Ybn,h)==null),
+                    cache.GetYbn,h=>h.ToString(),null,CancellationToken.None).GetAwaiter().GetResult();
+                request.Maps.AddRange(maps.Files.Values.Concat(projectFiles.OfType<YmapFile>()));
+                request.Collisions.AddRange(bounds.Files.Values.Concat(projectFiles.OfType<YbnFile>()).Where(b=>{
+                    var stem = Path.GetFileNameWithoutExtension(b.FilePath ?? b.Name);
+                    var hash = JenkHash.GenHash(stem.Substring(ZonePackageExporter.CollisionPrefix(stem).Length).ToLowerInvariant());
+                    return !space.IsInteriorBound(hash) && !(request.Sources.Archetype(hash,cache) is MloArchetype);
+                }));
+                var candidates = new List<YmapEntityDef>();
+                foreach (var map in request.Maps)
+                {
+                    foreach (var e in map.AllEntities ?? Array.Empty<YmapEntityDef>())
+                    {
+                        e.SetArchetype(request.Sources.Archetype(e._CEntityDef.archetypeName, cache));
+                        var box = request.Sources.ScanBounds(e);
+                        if ((e.Archetype != null || e.IsMlo) && volume.OverlapsBox(box.Minimum-request.Pivot,box.Maximum-request.Pivot))
+                            candidates.Add(e);
+                    }
+                }
+                var overrides = request.Sources.PlacementOverrides(candidates);
+                Console.WriteLine("Coincident game placements superseded by project: " + overrides.Count);
+                foreach (var e in candidates.Where(e=>!overrides.ContainsKey(e)))
+                    request.Assets.Add(ZoneResourceLoader.LoadAssetAsync(e,cache,volume,request.Pivot,request.Warnings,null,CancellationToken.None,request.Sources).GetAwaiter().GetResult());
+            }
+            finally { cancel.Cancel(); worker.Wait(); }
+        }
+        var result = new ZonePackageExporter(request,CancellationToken.None).Export(Console.WriteLine);
+        ValidatePackage(result.Directory);
+        Console.WriteLine("PASS: " + result.ClippedHd + " clipped HD, " + result.References + " references. Package: " + result.Directory);
     }
 
     static void ValidatePackage(string directory)
@@ -291,6 +411,17 @@ static class Program
         try { await ZoneResourceLoader.LoadDrawableAsync(arche, h => ydd, h => null, h => null, null, CancellationToken.None); }
         catch (InvalidDataException ex) { missingEntry = ex.Message.Contains("delayed_slod"); }
         Check(missingEntry, "Loaded dictionary missing its LOD entry was silently accepted.");
+        ydd.FilePath = "lod_group.ydd"; arche.DrawableDict = ZoneProjectSources.NameHash(ydd);
+        var project = new ZoneProjectSources(new GameFile[] { ydd });
+        Check(project.ProjectModel(arche).MissingEntry, "Removed project YDD member could resolve as vanilla.");
+        ready.FilePath = "delayed_slod.ydr";
+        project = new ZoneProjectSources(new GameFile[] { ydd, ready });
+        Check(project.ProjectModel(arche).Drawable == expected && project.ProjectModel(arche).File == ready, "Matching standalone project replacement ignored.");
+        ydd.Dict[arche.Hash] = expected;
+        Check(project.ProjectModel(arche).File == ydd, "Existing project dictionary member lost priority.");
+        ydd.Dict = null;
+        Check(!project.ProjectModel(arche).MissingEntry && project.ProjectModel(arche).File == ydd && project.ProjectModel(arche).Drawable == null,
+            "Unreadable project YDD was treated as a deliberately removed member.");
         loaded = await ZoneResourceLoader.LoadDrawableAsync(arche, h => null, h => new YdrFile { Loaded = true, Drawable = expected }, h => null, null, CancellationToken.None);
         Check(ReferenceEquals(loaded, expected), "Missing YDD did not fall back to standalone YDR.");
         loaded = await ZoneResourceLoader.LoadDrawableAsync(arche, h => null, h => null, h => null, null, CancellationToken.None);
@@ -307,11 +438,32 @@ static class Program
         var type = assembly.GetType("CodeWalker.Project.Panels.RageQuitZonePanel", true);
         using (var panel = (IDisposable)Activator.CreateInstance(type, new object[] { null }))
         {
+            var blendOption = (System.Windows.Forms.CheckBox)type.GetField("buildBlend",BindingFlags.NonPublic | BindingFlags.Instance).GetValue(panel);
+            Check(blendOption.Text.Contains(".blend") && !blendOption.Checked,"Blend conversion must be optional and initially disabled.");
+            Check(type.GetMethod("LaunchBlendBuilder",BindingFlags.NonPublic | BindingFlags.Static) != null,"Builder launcher missing from the zone panel.");
             object Call(string name, params object[] values) => type.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance).Invoke(panel, values);
             Vector3[] Points() => (Vector3[])type.GetProperty("Outline").GetValue(panel);
             bool Valid() { var state=type.GetProperty("Visual").GetValue(panel); return (bool)state.GetType().GetField("Valid").GetValue(state); }
             var seed = Square.Select(p=>new Vector3(p,12)).ToArray();
             Call("SetPoints", (object)seed);
+            var layout = (System.Windows.Forms.FlowLayoutPanel)type.GetField("layout", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(panel);
+            var nameBox = (System.Windows.Forms.TextBox)type.GetField("nameBox", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(panel);
+            var nameHint = layout.Controls.OfType<System.Windows.Forms.Label>().Single(l => l.Text.StartsWith("Package name"));
+            var exportButton = layout.Controls.OfType<System.Windows.Forms.Button>().Single(b => b.Text.StartsWith("Export new package"));
+            foreach (var invalid in new[] { "", "   ", "beach House", "Beach", "café", "a/b", new string('a', 49) })
+            {
+                nameBox.Text = invalid;
+                string error = ZonePackageExporter.GetPackageNameError(invalid.Trim());
+                Check(error != null && nameHint.Text == error, "The package name feedback missed an invalid name.");
+            }
+            exportButton.PerformClick();
+            Check(Points().SequenceEqual(seed) && nameBox.Enabled, "An invalid export disturbed the zone or locked the name field.");
+            foreach (string valid in new[] { "a", " beach_house_01 ", new string('a', 48) })
+            {
+                nameBox.Text = valid;
+                Check(nameHint.Text.StartsWith("Package name (") && (string)type.GetProperty("PackageName", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(panel) == valid.Trim(),
+                    "A corrected name or a name at the length limit was rejected or changed.");
+            }
             Check(Valid(),"Valid editor polygon rejected.");
             Call("SelectPoint",1);
             Call("BeginDrag");
@@ -426,6 +578,39 @@ static class Program
         ExportCase("geometry_split",growing,Vector3.Zero,2,60003);
     }
 
+    static void ExportBoxOccluders(string output)
+    {
+        var source = new YmapFile { Name = "vanilla_occl.ymap" };
+        var box = new BoxOccluder { iCenterX = 44, iCenterY = 76, iCenterZ = 16,
+            iLength = 12, iWidth = 6, iHeight = 4, iSinZ = 8192, iCosZ = 14189 };
+        source.AddBoxOccluder(new YmapBoxOccluder(source, box));
+        YmapFile Export(float pivotX, float halfWidth)
+        {
+            var origin = new Vector2(11, 19);
+            var request = new ZonePackageExporter.Request { Name = "test_occl_" + Guid.NewGuid().ToString("N").Substring(0,8),
+                OutputDirectory = output, Pivot = new Vector3(pivotX, 19, 4), MinZ = 0, MaxZ = 10,
+                Polygon = Square.Select(v => v * halfWidth + origin).ToArray() };
+            request.Maps.Add(source);
+            var result = new ZonePackageExporter(request, CancellationToken.None).Export();
+            var map = new YmapFile();
+            map.Load(File.ReadAllBytes(Path.Combine(result.Directory, request.Name + "_occl.ymap")));
+            return map;
+        }
+        var full = Export(10, 4);
+        var kept = full.BoxOccluders?.Single().Box;
+        Check(kept?.iCenterX == 4 && kept?.iCenterY == 0 && kept?.iCenterZ == 0 &&
+            kept?.iLength == box.iLength && kept?.iWidth == box.iWidth && kept?.iCosZ == box.iCosZ && kept?.iSinZ == box.iSinZ &&
+            (full.OccludeModels?.Length ?? 0) == 0, "Whole box occluder lost its native shape or local coordinates.");
+        Check(full._CMapData.entitiesExtentsMax.X > full._CMapData.entitiesExtentsMin.X, "Box-only YMAP lost its extents.");
+        var cut = Export(10, 1);
+        Check((cut.BoxOccluders?.Length ?? 0) == 0 && cut.OccludeModels?.Length > 0 &&
+            cut.OccludeModels.SelectMany(m => m.Vertices).All(v => Math.Abs(v.X - 1) <= 1.00001f && Math.Abs(v.Y) <= 1.00001f),
+            "Boundary box occluder extends past the zone.");
+        var precise = Export(10.125f, 4);
+        Check((precise.BoxOccluders?.Length ?? 0) == 0 && precise.OccludeModels?.Length > 0,
+            "An off-grid pivot silently rounded a box occluder's local center.");
+    }
+
     static void ExportRoundtrip(string fixture, string parent)
     {
         var source = XmlYdr.GetYdr(File.ReadAllText(fixture), Path.Combine(Path.GetDirectoryName(fixture), Path.GetFileNameWithoutExtension(Path.GetFileNameWithoutExtension(fixture)))) .Drawable;
@@ -451,6 +636,7 @@ static class Program
             var q = Quaternion.RotationAxis(Vector3.UnitZ, 0.35f);
             JenkIndex.Ensure("sollumz_cube");
             var def = new CEntityDef { archetypeName = JenkHash.GenHash("sollumz_cube"), position = pivot + new Vector3(0.75f,0,0), rotation = new Vector4(q.X,q.Y,q.Z,q.W), scaleXY = 0.75f, scaleZ = 1, lodLevel = (rage__eLodType)level, parentIndex = -1, lodDist = 500 };
+            if (level == 0) def.scaleXY = def.scaleZ = .01f; // Entire HD mesh, including both lights, fits the zone.
             var entity = new YmapEntityDef(new YmapFile(), 0, ref def);
             request.Assets.Add(new ZonePackageExporter.Asset { Entity = entity, Drawable = source });
         }

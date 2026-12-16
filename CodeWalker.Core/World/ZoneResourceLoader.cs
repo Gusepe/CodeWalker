@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using SharpDX;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -47,6 +48,80 @@ namespace CodeWalker.World
             return null;
         }
 
+        public static Task<ZonePackageExporter.Asset> LoadAssetAsync(YmapEntityDef entity, GameFileCache cache,
+            ZoneClipper volume, Vector3 pivot, List<string> warnings, Action<string> progress, CancellationToken token, ZoneProjectSources sources = null)
+            => LoadAssetAsync(entity, cache, volume, pivot, warnings, progress, token, sources, false);
+
+        public static async Task<ZonePackageExporter.Asset> LoadAssetAsync(YmapEntityDef entity, GameFileCache cache,
+            ZoneClipper volume, Vector3 pivot, List<string> warnings, Action<string> progress, CancellationToken token, ZoneProjectSources sources, bool keepHdWhole)
+        {
+            sources = sources ?? new ZoneProjectSources(Array.Empty<GameFile>());
+            var asset = new ZonePackageExporter.Asset { Entity = entity, KeepHdWhole = keepHdWhole };
+            if (entity.IsMlo)
+            {
+                asset.InteriorCollision = await sources.InteriorCollision(entity,cache.GetYbn,progress,token);
+                return asset;
+            }
+            var model = sources.ProjectModel(entity.Archetype);
+            if (model.MissingEntry)
+            {
+                asset.ModelFile = model.File;
+                asset.OmissionReason = "Omitted " + entity.Name + " (asset hash " + entity.Archetype.Hash.Hash + ") at "
+                    + sources.Describe(entity.Ymap) + " #" + entity.Index + ": missing entry in " + sources.Describe(model.File);
+                return asset;
+            }
+            var drawable = model.File != null ? model.Drawable ?? throw new InvalidDataException(
+                "Unreadable project drawable " + entity.Name + " in " + sources.Describe(model.File))
+                : await LoadDrawableAsync(entity.Archetype, cache.GetYdd, cache.GetYdr, cache.GetYft,
+                    file => progress?.Invoke("Loading drawable " + entity.Name + "…\n" + file), token);
+            asset.ModelFile = model.File ?? drawable?.Owner as GameFile;
+            asset.Drawable = drawable as Drawable;
+            asset.FragmentDrawable = drawable as FragDrawable;
+            var textureHashes = ZoneProjectSources.TextureHashes(entity.Archetype, cache).ToList();
+            // An individual YDD member cannot be fetched as a standalone YDR through the Blender API.
+            asset.PackageOriginal = sources.IsProject(asset.ModelFile) || asset.ModelFile is YddFile || sources.IsProject(entity.Archetype.Ytyp)
+                || textureHashes.Any(h => sources.Find(GameFileType.Ytd,h) != null);
+            if (ZonePackageExporter.IsHd(entity))
+            {
+                if (drawable == null) warnings.Add(entity.Name + ": HD drawable unavailable.");
+                var action = ZonePackageExporter.HdAction(asset, volume, pivot, sources);
+                if (action != ZonePackageExporter.HdExport.Clip && !(action == ZonePackageExporter.HdExport.Reference && asset.PackageOriginal)) return asset;
+            }
+            if (drawable == null) throw new InvalidOperationException(entity.Name + ": required drawable could not be loaded for export.");
+            var gameTextureHashes = textureHashes.Where(h => sources.Find(GameFileType.Ytd, h) == null);
+            var texturesLoaded = await LoadAsync(gameTextureHashes, cache.GetYtd,
+                h => cache.GetYtdEntry(h)?.Path ?? ("YTD 0x" + h.ToString("X8")),
+                (done, total, file) => progress?.Invoke("Textures for " + entity.Name + ": " + done + "/" + total + "\n" + file), token);
+            var txds = new List<YtdFile>();
+            foreach (var hash in textureHashes)
+            {
+                if (sources.Find(GameFileType.Ytd, hash) is YtdFile projectTextures)
+                {
+                    if (projectTextures.TextureDict == null) throw new InvalidDataException("Unreadable texture dictionary: " + sources.Describe(projectTextures));
+                    txds.Add(projectTextures);
+                }
+                else if (texturesLoaded.Files.TryGetValue(hash, out var gameTextures)) txds.Add(gameTextures);
+            }
+            foreach (uint missing in texturesLoaded.Missing) warnings.Add(entity.Name + ": texture dictionary not found: 0x" + missing.ToString("X8"));
+            foreach (var texture in drawable.ShaderGroup?.Shaders?.data_items?.SelectMany(s => s.ParametersList?.Parameters ?? new ShaderParameter[0]).Where(p => p.DataType == 0).Select(p => p.Data as TextureBase).Where(t => t != null) ?? Enumerable.Empty<TextureBase>())
+            {
+                uint hash = JenkHash.GenHash(texture.Name.ToLowerInvariant());
+                var resolved = drawable.ShaderGroup?.TextureDictionary?.Lookup(hash);
+                var owner = resolved == null ? txds.FirstOrDefault(t => t.TextureDict?.Lookup(hash) != null) : null;
+                if (owner != null) resolved = owner.TextureDict.Lookup(hash);
+                if (resolved == null)
+                {
+                    var fallback = await ZoneResourceLoader.LoadAsync(new[] { hash }, cache.TryGetTextureDictForTexture,
+                        h => "texture lookup: " + texture.Name + " (0x" + h.ToString("X8") + ")",
+                        (done, total, file) => progress?.Invoke("Resolving " + file), token);
+                    if (fallback.Files.TryGetValue(hash, out var txd)) { owner = txd; resolved = txd.TextureDict?.Lookup(hash); }
+                }
+                if (resolved == null) warnings.Add(entity.Name + ": texture not resolved: " + texture.Name);
+                else { asset.Textures.Add(resolved); if (owner != null) asset.TextureFiles.Add(owner); }
+            }
+            return asset;
+        }
+
         public sealed class Result<T> where T : GameFile
         {
             // Keep strong references to completed files for the whole scan/export.
@@ -65,7 +140,7 @@ namespace CodeWalker.World
             int concurrency = 4, int timeoutMilliseconds = 45000, int pollMilliseconds = 100) where T : GameFile
         {
             if (concurrency < 1 || concurrency > 4 || timeoutMilliseconds < 1 || pollMilliseconds < 1)
-                throw new ArgumentOutOfRangeException("Use 1–4 pending requests and positive timing values.");
+                throw new ArgumentOutOfRangeException("Use 1â€“4 pending requests and positive timing values.");
             var queue = new Queue<uint>(hashes.Distinct());
             int total = queue.Count;
             var pending = new List<Pending<T>>();

@@ -49,6 +49,21 @@ assert originals[2][0].name == "lamp.yft.xml", "Fragment/fallback name resolutio
 assert len(warnings) == 1 and "base.rpf" in warnings[0], "Ambiguity not reported"
 assert len(requests) == 2, "Repeated occurrences caused repeated downloads"
 assert (cache / "sources.json").is_file()
+recorded = dict(references[0], model_source=r"game: base.rpf\cube.ydr")
+with patch.object(module, "api_post", side_effect=[
+        [r"mods\base.rpf\cube.ydr", r"base.rpf\cube.ydr"],
+        RuntimeError("inspect exact download")]) as api:
+    try:
+        module.resolve_api_originals([recorded], cache_parent=cache_parent)
+    except RuntimeError as exc:
+        assert str(exc) == "inspect exact download"
+    assert api.call_args.args[2]["FullPaths"] == [r"base.rpf\cube.ydr"]
+with patch.object(module, "api_post", return_value=[r"alternate.rpf\cube.ydr"]) as api:
+    try:
+        module.resolve_api_originals([recorded], cache_parent=cache_parent)
+        raise AssertionError("Substituted a model from another archive")
+    except ValueError as exc:
+        assert "scanned game file" in str(exc) and api.call_count == 1
 for result, message in (([], "HD models not found"), ({"error": "bad"}, "Unexpected RageQuit search response")):
     with patch.object(module, "api_post", return_value=result) as api:
         try:

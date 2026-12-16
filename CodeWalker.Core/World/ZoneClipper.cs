@@ -25,6 +25,7 @@ namespace CodeWalker.World
         public Vector2[] Polygon { get; }
         public float MinZ { get; }
         public float MaxZ { get; }
+        public bool IsConvex { get; }
         private readonly List<Vector2[]> cells = new List<Vector2[]>();
 
         public ZoneClipper(IEnumerable<Vector2> polygon, float minZ, float maxZ)
@@ -48,6 +49,8 @@ namespace CodeWalker.World
             for (int i = 0; i < Polygon.Length; i++) area += Cross(Polygon[i], Polygon[(i + 1) % Polygon.Length]);
             if (Math.Abs(area) < Epsilon) throw new ArgumentException("The polygon has zero area.");
             if (area < 0) Array.Reverse(Polygon);
+            IsConvex = Enumerable.Range(0, Polygon.Length).All(i =>
+                Side(Polygon[i], Polygon[(i + 1) % Polygon.Length], Polygon[(i + 2) % Polygon.Length]) >= 0);
             var ring = Polygon.ToList();
             // Remove redundant collinear points before ear clipping.
             bool changed = true;
@@ -89,7 +92,125 @@ namespace CodeWalker.World
         public bool Contains(Vector3 p) => p.Z >= MinZ - Epsilon && p.Z <= MaxZ + Epsilon
             && cells.Any(t => InTriangle(new Vector2(p.X, p.Y), t[0], t[1], t[2]));
 
+        public bool OverlapsBox(Vector3 min, Vector3 max)
+        {
+            if (min == max) return Contains(min);
+            if (max.Z < MinZ || min.Z > MaxZ) return false;
+            // Separating axes of each triangle and the XY rectangle. Works for
+            // flat decals and when the rectangle completely surrounds the zone.
+            foreach (var t in cells)
+            {
+                if (t.All(p => p.X < min.X) || t.All(p => p.X > max.X) ||
+                    t.All(p => p.Y < min.Y) || t.All(p => p.Y > max.Y)) continue;
+                bool separated = false;
+                for (int i = 0; i < 3; i++)
+                {
+                    var a = t[i]; var b = t[(i + 1) % 3];
+                    var furthest = new Vector2(b.Y > a.Y ? min.X : max.X, b.X > a.X ? max.Y : min.Y);
+                    if (Side(a, b, furthest) < -Epsilon) { separated = true; break; }
+                }
+                if (!separated) return true;
+            }
+            return false;
+        }
+
+        public bool ContainsBox(Vector3 min, Vector3 max)
+        {
+            if (min.Z < MinZ || max.Z > MaxZ) return false;
+            var corners = new[] { new Vector2(min.X, min.Y), new Vector2(max.X, min.Y), new Vector2(max.X, max.Y), new Vector2(min.X, max.Y) };
+            if (!corners.All(p => Contains(new Vector3(p, min.Z)))) return false;
+            if (IsConvex) return true;
+            // All corners may lie on opposite sides of a concave inlet. Treat
+            // contact with its boundary conservatively and let triangle clipping decide.
+            for (int i = 0; i < Polygon.Length; i++)
+            {
+                var a = Polygon[i]; var b = Polygon[(i + 1) % Polygon.Length];
+                if (Math.Max(a.X,b.X) < min.X || Math.Min(a.X,b.X) > max.X ||
+                    Math.Max(a.Y,b.Y) < min.Y || Math.Min(a.Y,b.Y) > max.Y) continue;
+                if (!corners.All(p => Side(a,b,p) > Epsilon) && !corners.All(p => Side(a,b,p) < -Epsilon)) return false;
+            }
+            return true;
+        }
+
         public Vector2[][] GetTriangles() => cells.Select(t => t.ToArray()).ToArray();
+
+        // One cutter per source geometry. Its cache shares intersections between indexed
+        // neighbours, while coincident vertices on different UV/normal seams stay distinct.
+        public sealed class MeshCutter
+        {
+            private readonly ZoneClipper volume;
+            private readonly Dictionary<(Vertex, Vertex, int), Vertex> intersections = new Dictionary<(Vertex, Vertex, int), Vertex>();
+            public MeshCutter(ZoneClipper volume) { this.volume = volume; }
+
+            private Vertex Intersect(Vertex a, Vertex b, double da, double db, int plane)
+            {
+                if (da == 0) return a;
+                if (db == 0) return b;
+                if (intersections.TryGetValue((a,b,plane), out var found) || intersections.TryGetValue((b,a,plane), out found)) return found;
+                return intersections[(a,b,plane)] = Vertex.Lerp(a, b, (float)(da / (da - db)));
+            }
+
+            private List<Vertex> Half(List<Vertex> polygon, double[] distances, int plane, int sign)
+            {
+                var result = new List<Vertex>();
+                int prev = polygon.Count - 1;
+                for (int i = 0; i < polygon.Count; prev = i++)
+                {
+                    if (distances[i] * distances[prev] < 0)
+                        result.Add(Intersect(polygon[prev], polygon[i], distances[prev], distances[i], plane));
+                    if (sign * distances[i] >= 0) result.Add(polygon[i]);
+                }
+                return result;
+            }
+
+            public IEnumerable<Vertex[]> Clip(Vertex a, Vertex b, Vertex c)
+            {
+                var face = new List<Vertex> { a, b, c };
+                for (int z = 0; z < 2; z++)
+                {
+                    var distances = face.Select(v => z == 0 ? (double)v.Position.Z - volume.MinZ : (double)volume.MaxZ - v.Position.Z).ToArray();
+                    if (distances.Any(d => d < 0)) face = Half(face, distances, -1-z, 1);
+                    if (face.Count < 3) yield break;
+                }
+                var pieces = new List<List<Vertex>> { face };
+                var ring = volume.Polygon;
+                for (int edge = 0; edge < ring.Length; edge++)
+                {
+                    var start = ring[edge]; var end = ring[(edge + 1) % ring.Length];
+                    double dx = (double)end.X - start.X, dy = (double)end.Y - start.Y;
+                    for (int k = pieces.Count - 1; k >= 0; k--)
+                    {
+                        var poly = pieces[k];
+                        // A diagonal of the zone triangulation must never split an interior face.
+                        if (poly.All(v => v.Position.X < Math.Min(start.X,end.X)) || poly.All(v => v.Position.X > Math.Max(start.X,end.X))
+                            || poly.All(v => v.Position.Y < Math.Min(start.Y,end.Y)) || poly.All(v => v.Position.Y > Math.Max(start.Y,end.Y))) continue;
+                        var d = poly.Select(v => dx * ((double)v.Position.Y - start.Y) - dy * ((double)v.Position.X - start.X)).ToArray();
+                        if (!(d.Min() < 0 && d.Max() > 0)) continue;
+                        // The finite contour segment must reach the piece, not just its supporting line.
+                        double lo = double.PositiveInfinity, hi = double.NegativeInfinity;
+                        for (int i = 0, j = poly.Count-1; i < poly.Count; j = i++)
+                        {
+                            if (d[i] * d[j] > 0) continue;
+                            var p = poly[i].Position; var q = poly[j].Position;
+                            double t = d[i] == 0 ? 0 : d[i] / (d[i] - d[j]);
+                            double s = dx * (p.X-start.X + t*((double)q.X-p.X)) + dy * (p.Y-start.Y + t*((double)q.Y-p.Y));
+                            lo = Math.Min(lo,s); hi = Math.Max(hi,s);
+                        }
+                        if (hi < 0 || lo > dx*dx + dy*dy) continue;
+                        pieces[k] = Half(poly, d, edge, 1);
+                        pieces.Add(Half(poly, d, edge, -1));
+                    }
+                }
+                foreach (var poly in pieces)
+                {
+                    var center = poly.Aggregate(Vector3.Zero,(sum,v) => sum + v.Position) / poly.Count;
+                    if (!volume.Contains(center)) continue;
+                    for (int i = 1; i + 1 < poly.Count; i++)
+                        if (Vector3.Cross(poly[i].Position-poly[0].Position, poly[i+1].Position-poly[0].Position).LengthSquared() >= 1e-14f)
+                            yield return new[] {poly[0], poly[i], poly[i+1]};
+                }
+            }
+        }
 
         /// <summary>Returns triangles, interpolating all continuous vertex attributes at cuts. No caps.</summary>
         public List<Vertex[]> Clip(Vertex a, Vertex b, Vertex c)

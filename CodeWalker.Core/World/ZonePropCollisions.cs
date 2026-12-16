@@ -46,8 +46,7 @@ namespace CodeWalker.World
                             var poses = fragment.BoneTransforms?.Items;
                             if (boneIndex < (poses?.Length ?? 0))
                             {
-                                var p = poses[boneIndex]; var a = p.Row1; var b = p.Row2; var c = p.Row3;
-                                pose = new Matrix(a.X,b.X,c.X,0,a.Y,b.Y,c.Y,0,a.Z,b.Z,c.Z,0,a.W,b.W,c.W,1);
+                                pose = poses[boneIndex].ToMatrix();
                             }
                             local = pc.Drawable1.FragMatrix.ToMatrix() * pose;
                         }

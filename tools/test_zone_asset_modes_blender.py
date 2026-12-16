@@ -48,7 +48,7 @@ with tempfile.TemporaryDirectory(prefix="zone_asset_policy_", dir=library.parent
     medium = copy.deepcopy(levels.find("DrawableModelsHigh"))
     medium.tag = "DrawableModelsMedium"
     levels.append(medium)
-    for name, root, expected in (("simple", simple, True), ("multiple", multi, False), ("lod_levels", levels, True)):
+    for name, root, expected in (("simple", simple, False), ("multiple", multi, False), ("lod_levels", levels, False)):
         source = temp / (name + ".ydr.xml")
         ET.ElementTree(root).write(source, encoding="utf-8", xml_declaration=True)
         assert module.asset_import_policy(source, name)[0] == expected, name
@@ -63,8 +63,11 @@ with tempfile.TemporaryDirectory(prefix="zone_asset_policy_", dir=library.parent
     fixture_manifest = {
         "schema": "ragequit.zone-package", "version": 3, "name": "mode_fixture", "pivot_world": [0, 0, 0],
         "assets": [], "collisions": [], "occlusion": "empty.ymap",
-        "references": [{"archetype": "multiple", "asset_name": "multiple", "asset_type": "drawable",
-                        "position": [2, 3, 4], "rotation_xyzw": [0, 0, 0, 1], "scale": [1, 1, 1]}],
+        "references": [{"archetype": name, "asset_name": model, "asset_type": "drawable",
+                        "position": [x, 3, 4], "rotation_xyzw": [0, 0, 0, 1], "scale": [1, 1, 1],
+                        "entity_placement": {"flags": 4, "lodDist": 42.5}}
+                       for x, name, model in ((2, "multiple", "multiple"), (3, "simple", "simple"),
+                                              (4, "prop_test", "simple"))],
     }
     # Reuse the package's valid YMAP structure rather than an incomplete XML stub.
     source_manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8-sig"))
@@ -73,9 +76,17 @@ with tempfile.TemporaryDirectory(prefix="zone_asset_policy_", dir=library.parent
     print("Asset import test: multiple-model fixture", flush=True)
     fixture_instances = module.import_package(temp, temp)
     fixture_base = next(obj.instance_collection for obj in fixture_instances if obj.get("rq_zone_role") == "base")
-    fixture_root = next(obj for obj in fixture_base.all_objects if obj.get("rq_zone_archetype"))
+    fixture_roots = {obj["rq_zone_archetype"]: obj for obj in fixture_base.all_objects if obj.get("rq_zone_archetype")}
+    fixture_root = fixture_roots["multiple"]
     assert fixture_root.type != "MESH" and fixture_root["rq_zone_import_mode"] == "hierarchy"
     assert fixture_root.children and "multiple_models" in fixture_root["rq_zone_import_reason"]
+    building = fixture_roots["simple"]
+    assert building.type == "EMPTY" and building.sollum_type == "sollumz_drawable"
+    model, = building.children
+    assert model.sollum_type == "sollumz_drawable_model" and not model.get("rq_zone_entity_placement")
+    prop = fixture_roots["prop_test"]
+    assert prop.type == "MESH" and not prop.children
+    assert all(json.loads(o["rq_zone_entity_placement"])["lodDist"] == 42.5 for o in (building, prop))
 
 before = set(bpy.data.objects)
 manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8-sig"))
@@ -153,6 +164,11 @@ assert "FINISHED" in bpy.ops.ragequit.make_zone_editable()
 bpy.context.view_layer.update()
 assert all(obj in set(bpy.data.objects) and obj.instance_type == "COLLECTION" for obj in other_instances)
 created = set(bpy.data.objects) - before_realization
+editable = bpy.data.collections[base.name + "_editable"]
+editable_assets, = editable.children
+assert editable_assets.get("rq_zone_asset_collection")
+assert len(editable_assets.objects) == len(base.children[0].objects)
+assert all(obj in created and obj.get("rq_zone_import_reason") != "prop" for obj in editable_assets.objects)
 assert all(obj.parent is None or obj.parent in created for obj in created), "Realization added a wrapper parent"
 copies = [obj for obj in created if obj.get("rq_zone_role") == "base"]
 assert len(copies) == len(expected)

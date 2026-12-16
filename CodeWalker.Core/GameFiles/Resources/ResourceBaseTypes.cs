@@ -118,6 +118,8 @@ namespace CodeWalker.GameFiles
                 Row3 = new Vector4(0, 0, 1, 0);
             }
         }
+        public Matrix ToMatrix() => new Matrix(Row1.X,Row2.X,Row3.X,0, Row1.Y,Row2.Y,Row3.Y,0,
+            Row1.Z,Row2.Z,Row3.Z,0, Row1.W,Row2.W,Row3.W,1);
         public float[] ToArray()
         {
             return new[] { Row1.X, Row1.Y, Row1.Z, Row1.W, Row2.X, Row2.Y, Row2.Z, Row2.W, Row3.X, Row3.Y, Row3.Z, Row3.W };

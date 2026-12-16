@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.WindowsDesktop">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <LangVersion>latest</LangVersion>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>CodeWalker.ZoneBlendBuilder</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System.Web.Extensions" />
+    <EmbeddedResource Include="..\tools\build_zone_blend.py" LogicalName="build_zone_blend.py" />
+    <EmbeddedResource Include="..\tools\import_zone_package.py" LogicalName="import_zone_package.py" />
+    <EmbeddedResource Include="..\tools\zone_workspace.blend" LogicalName="zone_workspace.blend" />
+  </ItemGroup>
+</Project>
